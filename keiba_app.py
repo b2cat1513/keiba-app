@@ -12,7 +12,7 @@ import io
 import difflib
 import shutil
 
-APP_PATCH_VERSION = "Ver1.21.16"
+APP_PATCH_VERSION = "Ver1.21.17"
 
 try:
     import numpy as np
@@ -10727,6 +10727,33 @@ bt_cols=["開催日","競馬場","レース番号","レース名","馬番","馬�
 
 # バックテスト専用の永続SQLite。予想ロジック・学習DBとは分離する。
 BT_DB_PATH = Path(__file__).with_name("jenny_backtest.db")
+
+def _bt_normalize_race_part(value, kind):
+    """レース照合用の表記ゆれを正規化する（画面表示の元データは変更しない）。"""
+    import unicodedata
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if kind == "date":
+        text = text.replace("ー", "-").replace("―", "-").replace("−", "-").replace("／", "/")
+        m = re.search(r"(20\\d{2})\\s*[-/.年]\\s*(\\d{1,2})\\s*[-/.月]\\s*(\\d{1,2})日?", text)
+        if m:
+            return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        return re.sub(r"\\s+", "", text)
+    if kind == "track":
+        text = re.sub(r"\\s+", "", text)
+        text = re.sub(r"競馬場$", "", text)
+        return text
+    if kind == "race_no":
+        m = re.search(r"(\\d+)", text)
+        return str(int(m.group(1))) if m else text
+    return text
+
+def _bt_make_race_key(day, track, race_no):
+    return "|".join((
+        _bt_normalize_race_part(day, "date"),
+        _bt_normalize_race_part(track, "track"),
+        _bt_normalize_race_part(race_no, "race_no"),
+    ))
+
 def _bt_db_init():
     with sqlite3.connect(str(BT_DB_PATH), timeout=20) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS backtest_records (race_key TEXT NOT NULL, horse_no INTEGER NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (race_key, horse_no))")
@@ -10761,7 +10788,9 @@ def _bt_db_save(df):
                     try: value=value.item()
                     except Exception: pass
                 item[c]=value
-            race_parts=[str(item.get(k) or "").strip() for k in ("開催日","競馬場","レース番号")]
+            race_parts=[_bt_normalize_race_part(item.get("開催日"), "date"),
+                        _bt_normalize_race_part(item.get("競馬場"), "track"),
+                        _bt_normalize_race_part(item.get("レース番号"), "race_no")]
             horse_no=item.get("馬番")
             if not all(race_parts) or horse_no in (None, ""):
                 continue
@@ -11002,7 +11031,9 @@ if len(valid):
     _bt_current = valid.copy()
     _bt_all = pd.concat([_bt_hist, _bt_current], ignore_index=True)
     if len(_bt_all):
-        _bt_all["_merge_race_key"] = _bt_all[["開催日","競馬場","レース番号"]].fillna("").astype(str).agg("|".join, axis=1)
+        _bt_all["_merge_race_key"] = _bt_all.apply(
+            lambda r: _bt_make_race_key(r.get("開催日"), r.get("競馬場"), r.get("レース番号")), axis=1
+        )
         _bt_all["_merge_horse_no"] = pd.to_numeric(_bt_all["馬番"], errors="coerce")
         _bt_all = _bt_all.drop_duplicates(subset=["_merge_race_key","_merge_horse_no"], keep="last").drop(columns=["_merge_race_key","_merge_horse_no"])
     bt_work = _bt_all.copy()
@@ -11014,7 +11045,9 @@ if len(valid):
         race_keys = ["レース名"]
     for col in race_keys:
         bt_work[col] = bt_work[col].fillna("").astype(str).str.strip()
-    bt_work["_race_key"] = bt_work[race_keys].agg(" | ".join, axis=1)
+    bt_work["_race_key"] = bt_work.apply(
+        lambda r: _bt_make_race_key(r.get("開催日"), r.get("競馬場"), r.get("レース番号")), axis=1
+    )
     bt_work = bt_work[(bt_work["馬名"].fillna("").astype(str).str.strip() != "") & bt_work["U指数"].notna()]
     race_summaries = []
     for race_key, race_df in bt_work.groupby("_race_key", dropna=False):
