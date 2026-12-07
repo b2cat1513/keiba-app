@@ -12,7 +12,7 @@ import io
 import difflib
 import shutil
 
-APP_PATCH_VERSION = "Ver1.21.17"
+APP_PATCH_VERSION = "Ver1.21.18"
 
 try:
     import numpy as np
@@ -8275,32 +8275,47 @@ for item in row_tmp_data:
     j_data = JOCKEY_MASTER.get(jock, JOCKEY_MASTER["その他（自由手入力）"])
     jockey_auto = {"ability": 0.0, "value": 0.0, "ride_status": "不明", "reasons": []}
     
-    if name.strip() != "" and jock != "(未選択)":
-        j_data = JOCKEY_MASTER.get(jock, JOCKEY_MASTER["その他（自由手入力）"])
-        jockey_modifier = 0.0
-        
-        chosen_conditions = [sel_track, sel_style, sel_frame, sel_dist_change, sel_course]
-        for cond in chosen_conditions:
-            if cond in j_data.get("factors", {}):
-                jockey_modifier += j_data["factors"][cond]
-            elif cond and cond.endswith("m") and cond[:-1] in j_data.get("factors", {}):
-                jockey_modifier += j_data["factors"][cond[:-1]]
-                
-        # 特記事項1・2の手入力は廃止。入力済み情報からジョッキー条件を自動判定する。
-        jockey_auto = calculate_jockey_auto_conditions(
-            jockey=jock, previous_jockey=previous_jockey, trainer=trainer, owner=owner,
-            popularity=pop, race_class=race_class, course=sel_course, track=sel_track,
-            style=sel_style, frame=sel_frame, distance_change=sel_dist_change,
-            sex=sex, body_weight=wgh
-        )
+    # 騎手未選択でも馬自身の能力評価は実行する。未選択時は騎手倍率を1.0（補正なし）とする。
+    jockey_modifier = 0.0
+    leading_rate_adjustment = 0.0
+    final_jockey_rate = 1.0
+    base_jockey_rate = 1.0
+    mitigated_jockey_rate_without_leading = 1.0
+    mitigated_jockey_rate = 1.0
 
-        if jockey_modifier < 0 and l3f <= 33.9: jockey_modifier = 0.0
+    if name.strip() != "":
+        if jock != "(未選択)":
+            j_data = JOCKEY_MASTER.get(jock, JOCKEY_MASTER["その他（自由手入力）"])
+            chosen_conditions = [sel_track, sel_style, sel_frame, sel_dist_change, sel_course]
+            for cond in chosen_conditions:
+                if cond in j_data.get("factors", {}):
+                    jockey_modifier += j_data["factors"][cond]
+                elif cond and cond.endswith("m") and cond[:-1] in j_data.get("factors", {}):
+                    jockey_modifier += j_data["factors"][cond[:-1]]
 
-        # 騎手評価を一本化：基礎騎手力＋条件適性＋リーディング補助。
-        # リーディングは独立加点せず、小さな倍率補助として統合する。
-        leading_rate_adjustment = calculate_jockey_leading_rate_adjustment(jock)
-        combined_jockey_modifier = jockey_modifier + leading_rate_adjustment
-        final_jockey_rate = j_data["base"] + max(min(combined_jockey_modifier, 0.20), -0.20)
+            # 特記事項1・2の手入力は廃止。入力済み情報からジョッキー条件を自動判定する。
+            jockey_auto = calculate_jockey_auto_conditions(
+                jockey=jock, previous_jockey=previous_jockey, trainer=trainer, owner=owner,
+                popularity=pop, race_class=race_class, course=sel_course, track=sel_track,
+                style=sel_style, frame=sel_frame, distance_change=sel_dist_change,
+                sex=sex, body_weight=wgh
+            )
+
+            if jockey_modifier < 0 and l3f <= 33.9:
+                jockey_modifier = 0.0
+
+            # 騎手評価を一本化：基礎騎手力＋条件適性＋リーディング補助。
+            # リーディングは独立加点せず、小さな倍率補助として統合する。
+            leading_rate_adjustment = calculate_jockey_leading_rate_adjustment(jock)
+            combined_jockey_modifier = jockey_modifier + leading_rate_adjustment
+            final_jockey_rate = j_data["base"] + max(min(combined_jockey_modifier, 0.20), -0.20)
+            base_jockey_rate = j_data["base"] + max(min(jockey_modifier, 0.20), -0.20)
+            if _u_scoring_value < 45.0:
+                mitigated_jockey_rate_without_leading = 1.0 + (base_jockey_rate - 1.0) * 0.40
+                mitigated_jockey_rate = 1.0 + (final_jockey_rate - 1.0) * 0.40
+            else:
+                mitigated_jockey_rate_without_leading = 1.0 + (base_jockey_rate - 1.0) * 0.70
+                mitigated_jockey_rate = 1.0 + (final_jockey_rate - 1.0) * 0.70
         
         # 🌟 指数ベース補正 (ウマニティ Ｕ指数 基準化スケーリング)
         # 旧仕様の70.0/70.1付近の不連続を解消し、同じ変換式を一貫適用。
@@ -8311,15 +8326,7 @@ for item in row_tmp_data:
         else:
             score_breakdown["指数"] = round(scaled_index_score, 2)
 
-        base_jockey_rate = j_data["base"] + max(min(jockey_modifier, 0.20), -0.20)
-        if _u_scoring_value < 45.0:
-            mitigated_jockey_rate_without_leading = 1.0 + (base_jockey_rate - 1.0) * 0.40
-            mitigated_jockey_rate = 1.0 + (final_jockey_rate - 1.0) * 0.40
-        else:
-            mitigated_jockey_rate_without_leading = 1.0 + (base_jockey_rate - 1.0) * 0.70
-            mitigated_jockey_rate = 1.0 + (final_jockey_rate - 1.0) * 0.70
-        
-        horse_base_score = scaled_index_score
+        horse_base_score = scaled_index_score + _profile_apt_total + _recent_score
         score_breakdown["指数"] = round(scaled_index_score, 2)
         if idx > 0 and not _u_index_missing:
             evaluation_reasons.append(f"U指数・基礎指数 {idx:.1f}を反映")
@@ -8468,10 +8475,23 @@ for item in row_tmp_data:
                 evaluation_reasons.append("距離延長条件に合致して +3.0")
                 
             if is_upper_class_race:
-                if _u_scoring_value >= 65.0 or _u_scoring_value >= 88.0:
-                    horse_base_score += 2.0
-                    score_breakdown["血統・コース"] += 2.0
-                    evaluation_reasons.append("上級条件で指数水準を評価 +2.0")
+                # 上級条件のU指数を段階評価（既存の指数基本変換とは別の追加加点）。
+                if _u_scoring_value >= 95.0:
+                    _u_stage_bonus = 2.0
+                elif _u_scoring_value >= 85.0:
+                    _u_stage_bonus = 1.5
+                elif _u_scoring_value >= 75.0:
+                    _u_stage_bonus = 1.0
+                elif _u_scoring_value >= 65.0:
+                    _u_stage_bonus = 0.5
+                else:
+                    _u_stage_bonus = 0.0
+                if _u_stage_bonus:
+                    horse_base_score += _u_stage_bonus
+                    score_breakdown["血統・コース"] += _u_stage_bonus
+                    evaluation_reasons.append(
+                        f"上級条件のU指数段階評価（{_u_scoring_value:.1f}） {_u_stage_bonus:+.1f}"
+                    )
 
         if (sel_style in ["逃げ", "先行"]) and (l3f <= 34.5):
             horse_base_score += 3.0
