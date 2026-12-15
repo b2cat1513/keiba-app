@@ -12,7 +12,7 @@ import io
 import difflib
 import shutil
 
-APP_PATCH_VERSION = "Ver1.21.18"
+APP_PATCH_VERSION = "Ver1.21.19"
 
 try:
     import numpy as np
@@ -10494,29 +10494,91 @@ def _bt_parse_result_ocr(text):
     return out
 
 def _bt_parse_payout_ocr(text):
-    """払戻画像から単勝・3連複の100円払戻を抽出する。曖昧な場合は空欄のままにする。"""
-    raw = re.sub(r"\s+", " ", str(text or "")).replace(",", "")
+    """払戻画像から券種別の組合せ・払戻額を抽出する。曖昧な場合は空欄のまま原文確認を促す。"""
+    raw = re.sub(r"[\s　]+", " ", str(text or "")).replace(",", "")
     raw = re.sub(r"(?<=\d)[.．](?=\d{3}\s*円)", "", raw)
-    result = {"単勝払戻(100円)": None, "3連複払戻(100円)": None,
-              "単勝馬番": None, "3連複組合せ": ""}
-    m = re.search(r"単勝[^0-9]{0,12}(\d{1,2})[^0-9]{0,8}(\d{2,6})\s*円?", raw)
+    result = {
+        "単勝払戻(100円)": None, "単勝馬番": None,
+        "複勝払戻データ": "", "枠連組合せ": "", "枠連払戻(100円)": None,
+        "馬連組合せ": "", "馬連払戻(100円)": None,
+        "ワイド払戻データ": "", "馬単組合せ": "", "馬単払戻(100円)": None,
+        "3連複組合せ": "", "3連複払戻(100円)": None,
+        "3連単組合せ": "", "3連単払戻(100円)": None,
+        "その他払戻原文": str(text or "").strip(),
+    }
+
+    # OCR表記の揺れを吸収するため、券種ラベルごとに後続部分を切り出す。
+    labels = [
+        ("単勝", r"単\s*勝"), ("複勝", r"複\s*勝"),
+        ("枠連", r"枠\s*連"), ("馬連", r"馬\s*連"),
+        ("ワイド", r"ワ\s*イ\s*ド"), ("馬単", r"馬\s*単"),
+        ("3連複", r"3\s*連\s*複"), ("3連単", r"3\s*連\s*単"),
+    ]
+    found = []
+    for name, pattern in labels:
+        for match in re.finditer(pattern, raw):
+            found.append((match.start(), match.end(), name))
+    found.sort()
+    sections = {}
+    for i, (begin, finish, name) in enumerate(found):
+        stop = found[i + 1][0] if i + 1 < len(found) else len(raw)
+        sections.setdefault(name, raw[finish:stop])
+
+    # 単勝：馬番と払戻額の組を優先して抽出。
+    win_section = sections.get("単勝", "")
+    m = re.search(r"(?<!\d)(\d{1,2})\s*(?:番)?\s+(\d{2,7})\s*円", win_section)
+    if not m:
+        m = re.search(r"(?<!\d)(\d{1,2})\s+(\d{2,7})(?!\d)", win_section)
     if m:
         no, amount = int(m.group(1)), int(m.group(2))
         if 1 <= no <= 18 and 50 <= amount <= 1000000:
             result["単勝馬番"] = no
             result["単勝払戻(100円)"] = amount
-    m = re.search(r"3\s*連\s*複[^0-9]{0,12}(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s*[-ー－]\s*(\d{1,2})[^0-9]{0,12}(\d{2,7})\s*円?", raw)
-    if m:
-        nums = [int(m.group(i)) for i in (1, 2, 3)]
-        amount = int(m.group(4))
-        if all(1 <= n <= 18 for n in nums) and 50 <= amount <= 10000000:
-            result["3連複組合せ"] = "-".join(map(str, nums))
-            result["3連複払戻(100円)"] = amount
-    # OCRが「3連複」などの券種ラベルを落とした場合の救済。
-    # 3頭組合せ＋直後の金額を探し、3連単（3頭組合せの後に別金額）と混同しないよう
-    # 3連複の一般的な金額レンジと画像中の先行候補を確認する。
+
+    # 複勝：馬番:金額の組を複数保持。
+    place = []
+    for m in re.finditer(r"(?<!\d)(\d{1,2})\s*(?:番)?\s+(\d{2,7})\s*円", sections.get("複勝", "")):
+        no, amount = int(m.group(1)), int(m.group(2))
+        if 1 <= no <= 18 and 50 <= amount <= 1000000:
+            place.append(f"{no}:{amount}")
+    result["複勝払戻データ"] = "; ".join(dict.fromkeys(place))
+
+    # 枠連・馬連・馬単は2頭（枠）組合せ、ワイドは複数組を保存。
+    pair_specs = {
+        "枠連": ("枠連組合せ", "枠連払戻(100円)"),
+        "馬連": ("馬連組合せ", "馬連払戻(100円)"),
+        "馬単": ("馬単組合せ", "馬単払戻(100円)"),
+    }
+    for label, (combo_key, pay_key) in pair_specs.items():
+        m = re.search(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", sections.get(label, ""))
+        if m:
+            a, b, amount = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 1 <= a <= 18 and 1 <= b <= 18 and 50 <= amount <= 10000000:
+                result[combo_key] = f"{a}-{b}"
+                result[pay_key] = amount
+    wide = []
+    for m in re.finditer(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", sections.get("ワイド", "")):
+        a, b, amount = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= a <= 18 and 1 <= b <= 18 and 50 <= amount <= 10000000:
+            wide.append(f"{a}-{b}:{amount}")
+    result["ワイド払戻データ"] = "; ".join(dict.fromkeys(wide))
+
+    # 3連複・3連単は3頭組合せと金額を個別に保持。
+    for label, combo_key, pay_key in (
+        ("3連複", "3連複組合せ", "3連複払戻(100円)"),
+        ("3連単", "3連単組合せ", "3連単払戻(100円)"),
+    ):
+        m = re.search(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", sections.get(label, ""))
+        if m:
+            nums = [int(m.group(i)) for i in (1, 2, 3)]
+            amount = int(m.group(4))
+            if all(1 <= n <= 18 for n in nums) and 50 <= amount <= 10000000:
+                result[combo_key] = "-".join(map(str, nums))
+                result[pay_key] = amount
+
+    # ラベルの一部がOCRで欠けた場合の救済。3連複のみ、組合せ＋金額の候補を採用。
     if result["3連複払戻(100円)"] is None:
-        triples = list(re.finditer(r"(?<!\d)(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s+(\d{2,7})\s*円?", raw))
+        triples = list(re.finditer(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", raw))
         for tm in triples:
             nums = [int(tm.group(i)) for i in (1, 2, 3)]
             amount = int(tm.group(4))
@@ -10524,14 +10586,6 @@ def _bt_parse_payout_ocr(text):
                 result["3連複組合せ"] = "-".join(map(str, nums))
                 result["3連複払戻(100円)"] = amount
                 break
-    if result["単勝払戻(100円)"] is None:
-        # 券種名が欠落したOCRテキストでは、最初の「馬番 金額円」を単勝候補として保持。
-        first = re.search(r"(?<!\d)(\d{1,2})\s+(\d{2,6})\s*円", raw)
-        if first:
-            no, amount = int(first.group(1)), int(first.group(2))
-            if 1 <= no <= 18 and 50 <= amount <= 1000000:
-                result["単勝馬番"] = no
-                result["単勝払戻(100円)"] = amount
     return result
 
 
@@ -10932,7 +10986,9 @@ if p_clip.strip():
 # 1～18番を先に用意し、OCRで拾えなかった馬も一覧上で手入力できるようにする。
 # 実際の出走頭数に合わせて、不要な行はデータエディタから削除可能。
 starter_nos=sorted({int(r["馬番"]) for r in parsed_u if r.get("馬番")})
-by_no={no:{"馬番":no,"馬名":"","U指数":None,"実着順":None,"人気":None,"単勝オッズ":None,"騎手":"","騎手リーディング順位":None,"斤量":None} for no in (starter_nos or list(range(1,19)))}
+# OCRの読み落としで馬番行そのものが消えないよう、1～18番を先に用意する。
+# 実際に出走していない馬番は登録一覧で削除できる。
+by_no={no:{"馬番":no,"馬名":"","U指数":None,"実着順":None,"人気":None,"単勝オッズ":None,"騎手":"","騎手リーディング順位":None,"斤量":None} for no in range(1,19)}
 for rec in parsed_u:
     no=int(rec["馬番"]); base=by_no.setdefault(no,{"馬番":no,"馬名":"","U指数":None,"実着順":None,"人気":None,"単勝オッズ":None,"騎手":"","騎手リーディング順位":None,"斤量":None})
     for k in ("馬名","U指数","騎手","騎手リーディング順位","斤量"):
