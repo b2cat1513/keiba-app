@@ -12,7 +12,7 @@ import io
 import difflib
 import shutil
 
-APP_PATCH_VERSION = "Ver1.21.19"
+APP_PATCH_VERSION = "Ver1.21.21"
 
 try:
     import numpy as np
@@ -10494,9 +10494,10 @@ def _bt_parse_result_ocr(text):
     return out
 
 def _bt_parse_payout_ocr(text):
-    """払戻画像から券種別の組合せ・払戻額を抽出する。曖昧な場合は空欄のまま原文確認を促す。"""
-    raw = re.sub(r"[\s　]+", " ", str(text or "")).replace(",", "")
-    raw = re.sub(r"(?<=\d)[.．](?=\d{3}\s*円)", "", raw)
+    """払戻画像OCRを券種別に解析。縦結合見出し・金額の桁区切り誤認にも対応。"""
+    original = str(text or "")
+    raw = re.sub(r"[ \t　]+", " ", original)
+    lines = [re.sub(r"\s+", " ", x).strip() for x in original.splitlines() if x.strip()]
     result = {
         "単勝払戻(100円)": None, "単勝馬番": None,
         "複勝払戻データ": "", "枠連組合せ": "", "枠連払戻(100円)": None,
@@ -10504,87 +10505,127 @@ def _bt_parse_payout_ocr(text):
         "ワイド払戻データ": "", "馬単組合せ": "", "馬単払戻(100円)": None,
         "3連複組合せ": "", "3連複払戻(100円)": None,
         "3連単組合せ": "", "3連単払戻(100円)": None,
-        "その他払戻原文": str(text or "").strip(),
+        "その他払戻原文": original.strip(),
     }
 
-    # OCR表記の揺れを吸収するため、券種ラベルごとに後続部分を切り出す。
-    labels = [
-        ("単勝", r"単\s*勝"), ("複勝", r"複\s*勝"),
-        ("枠連", r"枠\s*連"), ("馬連", r"馬\s*連"),
-        ("ワイド", r"ワ\s*イ\s*ド"), ("馬単", r"馬\s*単"),
-        ("3連複", r"3\s*連\s*複"), ("3連単", r"3\s*連\s*単"),
-    ]
-    found = []
-    for name, pattern in labels:
-        for match in re.finditer(pattern, raw):
-            found.append((match.start(), match.end(), name))
-    found.sort()
-    sections = {}
-    for i, (begin, finish, name) in enumerate(found):
-        stop = found[i + 1][0] if i + 1 < len(found) else len(raw)
-        sections.setdefault(name, raw[finish:stop])
+    def amount_value(token):
+        token = str(token or "").replace(",", "").replace("，", "").replace("．", ".")
+        # 払戻は整数円。OCRが3,670円を3.670円と読むケースも桁区切りとして扱う。
+        digits = re.sub(r"\D", "", token)
+        try:
+            value = int(digits) if digits else None
+        except Exception:
+            value = None
+        return value if value is not None and 50 <= value <= 10000000 else None
 
-    # 単勝：馬番と払戻額の組を優先して抽出。
-    win_section = sections.get("単勝", "")
-    m = re.search(r"(?<!\d)(\d{1,2})\s*(?:番)?\s+(\d{2,7})\s*円", win_section)
-    if not m:
-        m = re.search(r"(?<!\d)(\d{1,2})\s+(\d{2,7})(?!\d)", win_section)
-    if m:
-        no, amount = int(m.group(1)), int(m.group(2))
-        if 1 <= no <= 18 and 50 <= amount <= 1000000:
-            result["単勝馬番"] = no
-            result["単勝払戻(100円)"] = amount
+    def parse_single(line):
+        m = re.search(r"(?<!\d)(\d{1,2})\s+(\d[\d,，.．]*)\s*(?:円|F9|F)?", line, re.I)
+        if not m:
+            return None
+        no = int(m.group(1)); amount = amount_value(m.group(2))
+        if 1 <= no <= 18 and amount is not None:
+            return no, amount
+        return None
 
-    # 複勝：馬番:金額の組を複数保持。
-    place = []
-    for m in re.finditer(r"(?<!\d)(\d{1,2})\s*(?:番)?\s+(\d{2,7})\s*円", sections.get("複勝", "")):
-        no, amount = int(m.group(1)), int(m.group(2))
-        if 1 <= no <= 18 and 50 <= amount <= 1000000:
-            place.append(f"{no}:{amount}")
-    result["複勝払戻データ"] = "; ".join(dict.fromkeys(place))
+    def parse_pair(line):
+        m = re.search(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d[\d,，.．]*)\s*(?:円|F9|F)?", line, re.I)
+        if not m:
+            return None
+        a, b, amount = int(m.group(1)), int(m.group(2)), amount_value(m.group(3))
+        if 1 <= a <= 18 and 1 <= b <= 18 and amount is not None:
+            return a, b, amount
+        return None
 
-    # 枠連・馬連・馬単は2頭（枠）組合せ、ワイドは複数組を保存。
-    pair_specs = {
-        "枠連": ("枠連組合せ", "枠連払戻(100円)"),
-        "馬連": ("馬連組合せ", "馬連払戻(100円)"),
-        "馬単": ("馬単組合せ", "馬単払戻(100円)"),
-    }
-    for label, (combo_key, pay_key) in pair_specs.items():
-        m = re.search(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", sections.get(label, ""))
-        if m:
-            a, b, amount = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            if 1 <= a <= 18 and 1 <= b <= 18 and 50 <= amount <= 10000000:
+    def parse_triple(line):
+        m = re.search(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d[\d,，.．]*)\s*(?:円|F9|F)?", line, re.I)
+        if not m:
+            return None
+        nums = [int(m.group(i)) for i in (1, 2, 3)]
+        amount = amount_value(m.group(4))
+        if all(1 <= n <= 18 for n in nums) and amount is not None:
+            return nums, amount
+        return None
+
+    # 単勝はラベル行に同居する場合と次行に分かれる場合の両方を許容。
+    win_idx = next((i for i, x in enumerate(lines) if re.search(r"単\s*勝", x)), None)
+    if win_idx is not None:
+        for line in lines[win_idx:win_idx + 3]:
+            item = parse_single(line)
+            if item:
+                result["単勝馬番"], result["単勝払戻(100円)"] = item
+                break
+
+    # 複勝：見出しがOCRで欠落しても、単勝の1行目の次～枠連の直前を複勝行として読む。
+    frame_idx = next((i for i, x in enumerate(lines) if re.search(r"枠\s*連", x)), None)
+    if win_idx is not None and frame_idx is not None and win_idx < frame_idx:
+        place_rows = []
+        win_consumed = False
+        for line in lines[win_idx:frame_idx]:
+            item = parse_single(line)
+            if not item:
+                continue
+            if not win_consumed and item[1] == result["単勝払戻(100円)"] and item[0] == result["単勝馬番"]:
+                win_consumed = True
+                continue
+            place_rows.append(f"{item[0]}:{item[1]}")
+        result["複勝払戻データ"] = "; ".join(dict.fromkeys(place_rows))
+    else:
+        place_idx = next((i for i, x in enumerate(lines) if re.search(r"複\s*勝", x)), None)
+        if place_idx is not None:
+            stop = frame_idx if frame_idx is not None else len(lines)
+            vals = [parse_single(x) for x in lines[place_idx:stop]]
+            result["複勝払戻データ"] = "; ".join(f"{a}:{b}" for item in vals if item for a,b in [item])
+
+    # 枠連・馬連・馬単：ラベル以降の最初の組合せ行。
+    pair_specs = [("枠連", "枠連組合せ", "枠連払戻(100円)"),
+                  ("馬連", "馬連組合せ", "馬連払戻(100円)"),
+                  ("馬単", "馬単組合せ", "馬単払戻(100円)")]
+    for label, combo_key, pay_key in pair_specs:
+        idx = next((i for i, x in enumerate(lines) if re.search(label, x)), None)
+        if idx is None:
+            continue
+        for line in lines[idx:idx + 3]:
+            item = parse_pair(line)
+            if item:
+                a, b, amount = item
                 result[combo_key] = f"{a}-{b}"
                 result[pay_key] = amount
-    wide = []
-    for m in re.finditer(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", sections.get("ワイド", "")):
-        a, b, amount = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 1 <= a <= 18 and 1 <= b <= 18 and 50 <= amount <= 10000000:
-            wide.append(f"{a}-{b}:{amount}")
-    result["ワイド払戻データ"] = "; ".join(dict.fromkeys(wide))
+                break
 
-    # 3連複・3連単は3頭組合せと金額を個別に保持。
-    for label, combo_key, pay_key in (
-        ("3連複", "3連複組合せ", "3連複払戻(100円)"),
-        ("3連単", "3連単組合せ", "3連単払戻(100円)"),
-    ):
-        m = re.search(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", sections.get(label, ""))
-        if m:
-            nums = [int(m.group(i)) for i in (1, 2, 3)]
-            amount = int(m.group(4))
-            if all(1 <= n <= 18 for n in nums) and 50 <= amount <= 10000000:
+    # ワイドは馬連の的中行の次～馬単の前にあるペア行をすべて保持。
+    quin_idx = next((i for i, x in enumerate(lines) if re.search(r"馬\s*連", x)), None)
+    exact_wide_idx = next((i for i, x in enumerate(lines) if re.search(r"ワ\s*イ\s*ド", x)), None)
+    exact_umatan_idx = next((i for i, x in enumerate(lines) if re.search(r"馬\s*単", x)), None)
+    if quin_idx is not None and exact_umatan_idx is not None:
+        wide_rows = []
+        skipped_quin = False
+        for line in lines[quin_idx:exact_umatan_idx]:
+            item = parse_pair(line)
+            if not item:
+                continue
+            a, b, amount = item
+            if not skipped_quin and result["馬連組合せ"] == f"{a}-{b}" and result["馬連払戻(100円)"] == amount:
+                skipped_quin = True
+                continue
+            wide_rows.append(f"{a}-{b}:{amount}")
+        result["ワイド払戻データ"] = "; ".join(dict.fromkeys(wide_rows))
+    elif exact_wide_idx is not None:
+        stop = exact_umatan_idx if exact_umatan_idx is not None else len(lines)
+        wide_rows = [parse_pair(x) for x in lines[exact_wide_idx:stop]]
+        result["ワイド払戻データ"] = "; ".join(f"{a}-{b}:{v}" for item in wide_rows if item for a,b,v in [item])
+
+    # 3連複・3連単。OCRの「1,530」「1.530」「3,670F9」を整数へ正規化。
+    for label, combo_key, pay_key in ((r"3\s*連\s*複", "3連複組合せ", "3連複払戻(100円)"),
+                                      (r"3\s*連\s*単", "3連単組合せ", "3連単払戻(100円)")):
+        idx = next((i for i, x in enumerate(lines) if re.search(label, x)), None)
+        if idx is None:
+            continue
+        for line in lines[idx:idx + 3]:
+            item = parse_triple(line)
+            if item:
+                nums, amount = item
                 result[combo_key] = "-".join(map(str, nums))
                 result[pay_key] = amount
-
-    # ラベルの一部がOCRで欠けた場合の救済。3連複のみ、組合せ＋金額の候補を採用。
-    if result["3連複払戻(100円)"] is None:
-        triples = list(re.finditer(r"(?<!\d)(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s*[-ー－―]\s*(\d{1,2})\s+(\d{2,7})\s*円", raw))
-        for tm in triples:
-            nums = [int(tm.group(i)) for i in (1, 2, 3)]
-            amount = int(tm.group(4))
-            if all(1 <= n <= 18 for n in nums) and 50 <= amount <= 1000000:
-                result["3連複組合せ"] = "-".join(map(str, nums))
-                result["3連複払戻(100円)"] = amount
                 break
     return result
 
@@ -10700,37 +10741,8 @@ def _bt_parse_free_result_text(text, u_rows=None):
 
 
 def _bt_parse_free_payout_text(text):
-    """券種ラベル付きの払戻コピペを解析。曖昧な券種は原文も保持する。"""
-    raw=re.sub(r"[\s　]+"," ",str(text or "")).replace(',','')
-    result={"単勝払戻(100円)":None,"単勝馬番":None,"3連複組合せ":"","3連複払戻(100円)":None,
-            "馬連組合せ":"","馬連払戻(100円)":None,"馬単組合せ":"","馬単払戻(100円)":None,
-            "3連単組合せ":"","3連単払戻(100円)":None,"枠連組合せ":"","枠連払戻(100円)":None,
-            "ワイド払戻データ":"","複勝払戻データ":"","その他払戻原文":str(text or "").strip()}
-    def pair(label, key_combo, key_pay):
-        m=re.search(label+r"\s*(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s+(\d{2,7})\s*円",raw)
-        if m:
-            result[key_combo]=m.group(1)+'-'+m.group(2); result[key_pay]=int(m.group(3))
-    m=re.search(r"単勝\s*(\d{1,2})\s*(\d{2,7})\s*円",raw)
-    if m: result['単勝馬番']=int(m.group(1)); result['単勝払戻(100円)']=int(m.group(2))
-    pair(r"枠連\s*",'枠連組合せ','枠連払戻(100円)')
-    pair(r"馬連\s*",'馬連組合せ','馬連払戻(100円)')
-    pair(r"馬単\s*",'馬単組合せ','馬単払戻(100円)')
-    m=re.search(r"3\s*連\s*複\s*(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s+(\d{2,7})\s*円",raw)
-    if m: result['3連複組合せ']='-'.join(m.group(i) for i in (1,2,3)); result['3連複払戻(100円)']=int(m.group(4))
-    m=re.search(r"3\s*連\s*単\s*(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s+(\d{2,7})\s*円",raw)
-    if m: result['3連単組合せ']='-'.join(m.group(i) for i in (1,2,3)); result['3連単払戻(100円)']=int(m.group(4))
-    # ワイド・複勝は複数組をまとめて保存（各組合せと金額の対応を失わない）
-    wide=[]
-    wide_section = raw.split("ワイド", 1)[1].split("馬単", 1)[0] if "ワイド" in raw else ""
-    for m in re.finditer(r"(\d{1,2})\s*[-ー－]\s*(\d{1,2})\s*(\d{2,7})\s*円",wide_section):
-        wide.append(f"{m.group(1)}-{m.group(2)}:{m.group(3)}")
-    result['ワイド払戻データ']='; '.join(wide)
-    place=[]
-    place_section = raw.split("複勝", 1)[1].split("枠連", 1)[0] if "複勝" in raw else ""
-    for m in re.finditer(r"(\d{1,2})\s*(\d{2,7})\s*円",place_section):
-        place.append(f"{m.group(1)}:{m.group(2)}")
-    result['複勝払戻データ']='; '.join(place)
-    return result
+    """払戻表のコピペも画像OCRと同じ解析器で処理する。"""
+    return _bt_parse_payout_ocr(text)
 
 
 def _bt_parse_tsv(text, kind):
@@ -10999,22 +11011,27 @@ for rec in parsed_r:
     if rec.get("馬名") and not base.get("馬名"): base["馬名"]=rec["馬名"]
     for k in ("実着順","人気","単勝オッズ","走破タイム","着差","上がり3F","通過順"):
         if rec.get(k) not in (None, ""): base[k]=rec[k]
+# レース単位の払戻情報は、U指数・馬名がそろった実在馬の行へ1回だけ保持する。
+# 分析時は勝ち馬行に限らずレース内の払戻値を参照する。
+payout_anchor_candidates = [
+    int(r["馬番"]) for r in parsed_u
+    if r.get("馬番") and r.get("馬名") and r.get("U指数") is not None
+]
+if not payout_anchor_candidates:
+    payout_anchor_candidates = [int(r["馬番"]) for r in parsed_u if r.get("馬番")]
+if not payout_anchor_candidates:
+    payout_anchor_candidates = [int(r["馬番"]) for r in parsed_r if r.get("馬番")]
+payout_anchor_no = min(payout_anchor_candidates) if payout_anchor_candidates else (min(by_no) if by_no else None)
 parsed=[]
 for no,rec in sorted(by_no.items()):
     rec.update({"開催日":bt_date,"競馬場":bt_track,"レース番号":bt_rno,"レース名":bt_name})
-    if payout_data.get("3連複払戻(100円)") is not None:
-        # 3連複はレース単位の払戻。全馬行への重複コピーを避け、
-        # 組合せの先頭馬番の行だけに保持する（組合せ自体は払戻画像原文で確認）。
-        combo_nums = [int(x) for x in re.findall(r"\d+", str(payout_data.get("3連複組合せ", "")))]
-        if combo_nums and no == combo_nums[0]:
-            rec["3連複組合せ"] = payout_data.get("3連複組合せ", "")
-            rec["3連複払戻(100円)"] = payout_data["3連複払戻(100円)"]
-    if payout_data.get("単勝払戻(100円)") is not None and no == payout_data.get("単勝馬番"):
-        rec["単勝払戻(100円)"] = payout_data["単勝払戻(100円)"]
-    # その他の払戻はレース単位の情報として先頭の出走馬行に1回だけ保存
-    if no == min(by_no) if by_no else False:
-        for payout_key in ("複勝払戻データ", "枠連組合せ", "枠連払戻(100円)", "馬連組合せ", "馬連払戻(100円)",
-                           "ワイド払戻データ", "馬単組合せ", "馬単払戻(100円)", "3連単組合せ", "3連単払戻(100円)", "その他払戻原文"):
+    # 払戻はレース単位の情報なので、表示上の重複を避けて1頭の行にだけ保存。
+    # アンカーはU指数・馬名がある馬を優先し、分析対象から消えないようにする。
+    if no == payout_anchor_no:
+        for payout_key in ("単勝払戻(100円)", "複勝払戻データ", "枠連組合せ", "枠連払戻(100円)",
+                           "馬連組合せ", "馬連払戻(100円)", "ワイド払戻データ", "馬単組合せ",
+                           "馬単払戻(100円)", "3連複組合せ", "3連複払戻(100円)",
+                           "3連単組合せ", "3連単払戻(100円)", "その他払戻原文"):
             if payout_data.get(payout_key) not in (None, ""):
                 rec[payout_key] = payout_data[payout_key]
     parsed.append(rec)
@@ -11139,8 +11156,9 @@ if len(valid):
         winner = winner_rows.sort_values("馬番").iloc[0]
         top1_hit = bool(int(top1["馬番"]) == int(winner["馬番"]))
         top3_hit = bool((top3["馬番"] == winner["馬番"]).any())
-        payout = winner.get("単勝払戻(100円)")
-        payout = float(payout) if pd.notna(payout) and float(payout) >= 0 else None
+        # 払戻はレース単位でアンカー馬行に保存されるため、勝ち馬行以外も検索する。
+        payout_values = pd.to_numeric(race_df.get("単勝払戻(100円)"), errors="coerce").dropna()
+        payout = float(payout_values.iloc[0]) if len(payout_values) else None
         race_summaries.append({
             "レース": race_key, "出走頭数": int(len(race_df)),
             "U指数1位": str(top1.get("馬名", "")), "U指数1位馬番": int(top1["馬番"]),
